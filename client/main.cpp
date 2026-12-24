@@ -169,13 +169,33 @@ float vertexAO(const World& w, int face, int x, int y, int z, const int c[3]) {
 
 int smoothLayer(Block b) {
     switch (b) {
-        case GRASS:    return SMOOTH_GRASS;
-        case DIRT:     return SMOOTH_DIRT;
-        case STONE:    return SMOOTH_ROCK;
-        case CONCRETE: return SMOOTH_BRICK;
-        case WOOD:     return SMOOTH_WOOD;
-        default:       return SMOOTH_ROCK;
+        case GRASS:          return SMOOTH_GRASS;
+        case DIRT:           return SMOOTH_DIRT;
+        case STONE:          return SMOOTH_ROCK;
+        case CONCRETE:       return SMOOTH_BRICK;
+        case WOOD:           return SMOOTH_WOOD;
+        case SAND:           return SMOOTH_SAND;
+        case ASPHALT:        return SMOOTH_ASPHALT;
+        case ROOF:           return SMOOTH_RED;
+        case TREE:           return SMOOTH_WOOD;
+        case CONTAINER_RED:  return SMOOTH_RED;
+        case CONTAINER_BLUE: return SMOOTH_BLUE;
+        case WHITE_WALL:     return SMOOTH_WHITE;
+        default:             return SMOOTH_ROCK;
     }
+}
+
+void addTreeMesh(std::vector<Vertex>& v, const TreePos& t) {
+    glm::vec3 base(t.x, t.y - 0.2f, t.z);
+    addSmoothCylinder(v, base, base + glm::vec3(0, 4.2f * t.scale, 0),
+                      0.28f * t.scale, 0.18f * t.scale, glm::vec3(0.28f,0.20f,0.13f), 10);
+    glm::vec3 leaf(0.19f, 0.38f, 0.18f);
+    addSmoothCone(v, base + glm::vec3(0, 2.0f * t.scale, 0),
+                  2.3f * t.scale, 3.2f * t.scale, leaf, 10);
+    addSmoothCone(v, base + glm::vec3(0, 3.6f * t.scale, 0),
+                  1.8f * t.scale, 2.8f * t.scale, leaf * 1.12f, 10);
+    addSmoothCone(v, base + glm::vec3(0, 5.0f * t.scale, 0),
+                  1.2f * t.scale, 2.2f * t.scale, leaf * 1.22f, 10);
 }
 
 // Smoothed vertex normal for structure blocks: average the exposed face
@@ -196,6 +216,7 @@ glm::vec3 smoothVoxelNormal(const World& w, int face, int x, int y, int z, const
 
 void bindVertexLayout(GLuint vao, GLuint vbo, const std::vector<Vertex>& verts,
                       GLenum usage);
+std::vector<std::vector<TreePos>> treeBuckets;
 
 void buildSmoothChunk(const World& w, const std::vector<float>& hmap,
                       int cx, int cz, ChunkMesh& mesh) {
@@ -253,6 +274,10 @@ void buildSmoothChunk(const World& w, const std::vector<float>& hmap,
                     push(0); push(2); push(3);
                 }
             }
+
+    // 3. Smooth trees whose trunks are solid world blocks (cover + collision).
+    const auto& bucket = treeBuckets[size_t(cz) * WORLD_CHUNKS + cx];
+    for (const auto& t : bucket) addTreeMesh(verts, t);
 
     if (!mesh.vao) {
         glGenVertexArrays(1, &mesh.vao);
@@ -323,6 +348,42 @@ std::vector<Vertex> buildSmoothViewModel(float recoil) {
     addSmoothCylinder(v, gun + glm::vec3(0.005f, -0.09f, 0.10f),
                       gun + glm::vec3(0.01f, -0.16f, 0.14f), 0.022f, 0.024f, polymer);
     return v;
+}
+
+GLuint buildMinimapTexture(const World& w) {
+    constexpr int M = 256;
+    std::vector<uint8_t> px(size_t(M) * M * 4);
+    for (int y = 0; y < M; ++y) {
+        for (int x = 0; x < M; ++x) {
+            int wx = x * WORLD_SIZE / M, wz = y * WORLD_SIZE / M;
+            int gh = w.groundHeight(wx, wz);
+            Block b = (gh >= 0) ? w.get(wx, gh, wz) : AIR;
+            glm::vec3 c(0.30f, 0.55f, 0.30f);
+            if (gh < int(SEA_LEVEL) + 1) c = glm::vec3(0.10f, 0.30f, 0.52f);
+            else if (b == SAND)  c = glm::vec3(0.78f, 0.71f, 0.50f);
+            else if (b == ASPHALT || b == CONCRETE || b == WHITE_WALL)
+                                 c = glm::vec3(0.48f, 0.47f, 0.45f);
+            else if (b == ROOF || b == CONTAINER_RED)
+                                 c = glm::vec3(0.65f, 0.30f, 0.25f);
+            else if (b == TREE)  c = glm::vec3(0.16f, 0.36f, 0.20f);
+            else if (b == STONE) c = glm::vec3(0.45f, 0.45f, 0.47f);
+            c *= 0.82f + 0.35f * std::clamp(float(gh) / 26.0f, 0.0f, 1.0f);
+            size_t i = (size_t(y) * M + x) * 4;
+            px[i] = uint8_t(std::clamp(c.r, 0.0f, 1.0f) * 255.0f);
+            px[i+1] = uint8_t(std::clamp(c.g, 0.0f, 1.0f) * 255.0f);
+            px[i+2] = uint8_t(std::clamp(c.b, 0.0f, 1.0f) * 255.0f);
+            px[i+3] = 255;
+        }
+    }
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, M, M, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    return tex;
 }
 
 struct Plane { glm::vec4 p; };
@@ -469,7 +530,10 @@ void main() {
         vec3 g = texture(uBlocks, vec3(vUV, float(0))).rgb;
         vec3 d = texture(uBlocks, vec3(vUV * 1.3, float(1))).rgb;
         vec3 r = texture(uBlocks, vec3(vUV * 0.7, float(2))).rgb;
+        vec3 s = texture(uBlocks, vec3(vUV * 1.1, float(6))).rgb;
         base = mix(mix(g, d, dirt), r, rock);
+        float beach = 1.0 - smoothstep(5.0, 7.5, vWorldPos.y);
+        base = mix(base, s, beach);
         base *= 0.88 + 0.24 * noise2(vWorldPos.xz * 0.018);
     } else if (vLayer < 0) {
         base = vColor;
@@ -553,8 +617,55 @@ void main() {
                                   + pow(max(0.0, 1.0 - sd * 13.0), 24.0) * 1.10);
     outColor = vec4(col, 1.0);
 })");
+    GLuint waterProg = linkProgram(R"(
+#version 330 core
+layout(location=0) in vec2 aXZ;
+uniform mat4 uVP;
+out vec3 vWorldPos;
+void main() {
+    vWorldPos = vec3(aXZ.x, 4.35, aXZ.y);
+    gl_Position = uVP * vec4(vWorldPos, 1.0);
+})", R"(
+#version 330 core
+uniform vec3 uCamPos;
+uniform vec3 uFogColor;
+uniform vec3 uSunDir;
+uniform float uTime;
+uniform float uFogStart;
+uniform float uFogEnd;
+in vec3 vWorldPos;
+out vec4 outColor;
+void main() {
+    vec2 p = vWorldPos.xz;
+    float w1 = sin(p.x * 0.42 + uTime * 1.1) * 0.055 + sin(p.y * 0.35 - uTime * 0.8) * 0.045;
+    float w2 = sin((p.x + p.y) * 0.25 + uTime * 0.6) * 0.04;
+    vec3 n = normalize(vec3(w1, 1.0, w2));
+    vec3 V = normalize(uCamPos - vWorldPos);
+    vec3 sun = normalize(uSunDir);
+    float fres = pow(1.0 - max(dot(n, V), 0.0), 4.0);
+    vec3 col = mix(vec3(0.05, 0.20, 0.36), vec3(0.12, 0.42, 0.56),
+                   0.45 + 0.25 * sin(p.x * 0.02 + p.y * 0.015));
+    col = mix(col, vec3(0.60, 0.76, 0.92), clamp(fres * 0.80, 0.0, 0.85));
+    vec3 H = normalize(sun + V);
+    col += vec3(1.0, 0.96, 0.86) * pow(max(dot(n, H), 0.0), 90.0) * 0.65;
+    float dist = length(vWorldPos - uCamPos);
+    float fog = clamp((dist - uFogStart) / (uFogEnd - uFogStart), 0.0, 1.0);
+    outColor = vec4(mix(col, uFogColor, fog * fog), 0.88);
+})");
     GLuint emptyVAO = 0;
     glGenVertexArrays(1, &emptyVAO);
+
+    GLuint waterVAO = 0, waterVBO = 0;
+    glGenVertexArrays(1, &waterVAO);
+    glGenBuffers(1, &waterVBO);
+    glBindVertexArray(waterVAO);
+    glBindBuffer(GL_ARRAY_BUFFER, waterVBO);
+    float quadXZ[12] = {0,0, 0,float(WORLD_SIZE), float(WORLD_SIZE),float(WORLD_SIZE),
+                        0,0, float(WORLD_SIZE),float(WORLD_SIZE), float(WORLD_SIZE),0};
+    glBufferData(GL_ARRAY_BUFFER, sizeof(quadXZ), quadXZ, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+    glBindVertexArray(0);
 
     // Shadow framebuffer (depth only)
     GLuint shadowFBO = 0, shadowTex = 0;
@@ -615,6 +726,15 @@ void main() {
     world.generate(WORLD_SEED);
     std::vector<float> heightMap;
     buildHeightMap(world, heightMap);
+    treeBuckets.assign(size_t(WORLD_CHUNKS) * WORLD_CHUNKS, {});
+    for (const auto& t : world.trees()) {
+        int tcx = std::clamp(int(t.x / CHUNK_SIZE), 0, WORLD_CHUNKS - 1);
+        int tcz = std::clamp(int(t.z / CHUNK_SIZE), 0, WORLD_CHUNKS - 1);
+        treeBuckets[size_t(tcz) * WORLD_CHUNKS + tcx].push_back(t);
+    }
+    GLuint minimapTex = buildMinimapTexture(world);
+    std::printf("Erangel island: %zu POIs, %zu trees\n",
+                world.pois().size(), world.trees().size());
 
     // ---- Runtime state ----
     Screen screen = Screen::MENU;
@@ -986,6 +1106,24 @@ void main() {
             glDrawArrays(GL_TRIANGLES, 0, playerCount);
         }
 
+        // ---- Animated ocean / sea channel ----
+        glUseProgram(waterProg);
+        glUniformMatrix4fv(glGetUniformLocation(waterProg, "uVP"), 1, GL_FALSE,
+                           glm::value_ptr(vp));
+        glUniform3fv(glGetUniformLocation(waterProg, "uCamPos"), 1, glm::value_ptr(eye));
+        glUniform3fv(glGetUniformLocation(waterProg, "uFogColor"), 1, glm::value_ptr(FOG_COLOR));
+        glUniform3fv(glGetUniformLocation(waterProg, "uSunDir"), 1, glm::value_ptr(SUN_DIR));
+        glUniform1f(glGetUniformLocation(waterProg, "uTime"), float(now));
+        glUniform1f(glGetUniformLocation(waterProg, "uFogStart"), FOG_START);
+        glUniform1f(glGetUniformLocation(waterProg, "uFogEnd"), FOG_END);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDepthMask(GL_FALSE);
+        glBindVertexArray(waterVAO);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glDepthMask(GL_TRUE);
+        glDisable(GL_BLEND);
+
         // ---- Smooth weapon viewmodel ----
         if (playing && myAlive) {
             auto vm = buildSmoothViewModel(recoil);
@@ -1050,6 +1188,23 @@ void main() {
                 ui.rect(cx + 10, cy + 10, 4, 4, hc);
             }
 
+            // Erangel minimap
+            float mmS = 176.0f, mmX = winW - mmS - 20.0f, mmY = winH - mmS - 110.0f;
+            ui.rect(mmX - 4, mmY - 4, mmS + 8, mmS + 8, PANEL);
+            ui.image(minimapTex, mmX, mmY, mmS, mmS);
+            ui.outline(mmX, mmY, mmS, mmS, 1.0f, {0.55f,0.60f,0.68f,0.85f});
+            for (const auto& p : world.pois()) {
+                float ppx = mmX + p.x / WORLD_SIZE * mmS;
+                float ppy = mmY + p.z / WORLD_SIZE * mmS;
+                ui.rect(ppx - 1.5f, ppy - 1.5f, 3, 3, ACCENT);
+                if (std::hypot(p.x - local.pos.x, p.z - local.pos.z) < 260.0f)
+                    ui.text(p.name, ppx, ppy + 4, 9, WHITE, 1);
+            }
+            float mpx = mmX + local.pos.x / WORLD_SIZE * mmS;
+            float mpy = mmY + local.pos.z / WORLD_SIZE * mmS;
+            ui.rect(mpx - 3, mpy - 3, 6, 6, {1.0f, 0.25f, 0.15f, 1.0f});
+            ui.rect(mpx - 1, mpy - 1, 2, 2, WHITE);
+
             ui.rect(20, winH - 96, 240, 76, PANEL);
             ui.rect(20, winH - 96, 4, 76, ACCENT);
             ui.text("HEALTH", 34, winH - 90, 14, MUTED);
@@ -1086,7 +1241,7 @@ void main() {
             ui.rect(cx - 260, cy - 180, 520, 380, {0.03f, 0.04f, 0.07f, 0.92f});
             ui.rect(cx - 260, cy - 180, 520, 6, ACCENT);
             ui.text("AKILL", cx, cy - 150, 76, WHITE, 1);
-            ui.text("BATTLE ROYALE  //  SMOOTH EDITION", cx, cy - 58, 16, ACCENT, 1);
+            ui.text("ERANGEL ISLAND  //  BATTLE ROYALE", cx, cy - 58, 16, ACCENT, 1);
             int mx = 0, my = 0;
             SDL_GetMouseState(&mx, &my);
             bool hov = inRect(mx, my, cx - 120, winH * 0.52f, 240, 56);

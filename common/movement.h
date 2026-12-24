@@ -21,16 +21,19 @@ struct PlayerBody {
     bool crouch = false;
 };
 
-// Deterministic spawn points so multiple test clients don't overlap.
+// Deterministic spawns spread across Erangel's named locations.
 inline glm::vec3 spawnPosition(const World& w, uint32_t id) {
-    static const int spots[8][2] = {
-        {24, 24}, {40, 24}, {24, 40}, {40, 40},
-        {24, 56}, {40, 56}, {56, 24}, {56, 40}
-    };
-    int sx = spots[id % 8][0], sz = spots[id % 8][1];
-    return glm::vec3(float(sx),
-                     float(w.groundHeight(sx, sz)) + 1.0f + PLAYER_HEIGHT * 0.5f,
-                     float(sz));
+    const auto& pois = w.pois();
+    if (pois.empty()) return glm::vec3(512.0f, 20.0f, 490.0f);
+    const POI& p = pois[id % pois.size()];
+    float angle = float(id) * 2.39996f;
+    int sx = int(p.x + std::cos(angle) * 16.0f);
+    int sz = int(p.z + std::sin(angle) * 16.0f);
+    int gh = w.groundHeight(sx, sz);
+    if (gh < int(SEA_LEVEL) + 1) { sx = int(p.x); sz = int(p.z); gh = w.groundHeight(sx, sz); }
+    return glm::vec3(float(sx) + 0.5f,
+                     float(std::max(gh, int(SEA_LEVEL) + 1)) + 1.0f + PLAYER_HEIGHT * 0.5f,
+                     float(sz) + 0.5f);
 }
 
 // THE single movement implementation used by both client prediction and server.

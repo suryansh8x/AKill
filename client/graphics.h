@@ -22,6 +22,12 @@ enum SmoothLayer : int {
     SMOOTH_BRICK,
     SMOOTH_CONCRETE,
     SMOOTH_WOOD,
+    SMOOTH_SAND,
+    SMOOTH_ASPHALT,
+    SMOOTH_LEAVES,
+    SMOOTH_RED,
+    SMOOTH_BLUE,
+    SMOOTH_WHITE,
     SMOOTH_COUNT
 };
 
@@ -40,7 +46,9 @@ public:
     bool load(const char* dir) {
         static const char* names[SMOOTH_COUNT] = {
             "grass_block_top", "dirt", "cobblestone",
-            "bricks", "light_gray_concrete", "oak_planks"
+            "bricks", "light_gray_concrete", "oak_planks",
+            "sand", "gray_concrete", "oak_leaves",
+            "red_concrete", "blue_concrete", "white_concrete"
         };
         constexpr int SRC = 16, DST = 256;
         std::vector<uint8_t> data(size_t(DST) * DST * 4 * SMOOTH_COUNT, 0);
@@ -228,6 +236,24 @@ inline void addSmoothCapsule(std::vector<Vertex>& v, const glm::vec3& base,
                       radius, radius, col);
     addSmoothSphere(v, base + glm::vec3(0,radius,0), radius, col, 14, 6);
     addSmoothSphere(v, base + glm::vec3(0,radius + cylinderHeight,0), radius, col, 14, 6);
+}
+
+inline void addSmoothCone(std::vector<Vertex>& v, const glm::vec3& base,
+                          float radius, float height, const glm::vec3& col, int seg = 12) {
+    glm::vec3 apex = base + glm::vec3(0, height, 0);
+    for (int s = 0; s < seg; ++s) {
+        float p0 = 6.2831853f * float(s) / seg;
+        float p1 = 6.2831853f * float(s + 1) / seg;
+        glm::vec3 d0(std::cos(p0), 0, std::sin(p0));
+        glm::vec3 d1(std::cos(p1), 0, std::sin(p1));
+        glm::vec3 a = base + d0 * radius, b = base + d1 * radius;
+        glm::vec3 n0 = glm::normalize(d0 * height + glm::vec3(0, radius, 0));
+        glm::vec3 n1 = glm::normalize(d1 * height + glm::vec3(0, radius, 0));
+        glm::vec3 na = glm::normalize(n0 + n1);
+        pushVert(v,a,n0,0,0,LAYER_FLAT,col);
+        pushVert(v,b,n1,1,0,LAYER_FLAT,col);
+        pushVert(v,apex,na,0.5f,1,LAYER_FLAT,col);
+    }
 }
 
 // Smooth-shaded stretched cube (rounded look via normal interpolation).

@@ -141,13 +141,14 @@ void main() {
         const char* fs = R"(
 #version 330 core
 uniform sampler2D uAtlas;
+uniform sampler2D uOverlay;
 in vec2 vUV;
 in vec4 vColor;
 in float vTex;
 out vec4 outColor;
 void main() {
-    float mask = vTex > 0.5 ? texture(uAtlas, vUV).r : 1.0;
-    outColor = vec4(vColor.rgb, vColor.a * mask);
+    if (vTex > 1.5) outColor = texture(uOverlay, vUV) * vColor;
+    else outColor = vec4(vColor.rgb, vColor.a * (vTex > 0.5 ? texture(uAtlas, vUV).r : 1.0));
 })";
         prog_ = link(vs, fs);
         glGenVertexArrays(1, &vao_);
@@ -185,6 +186,12 @@ void main() {
         rect(x + rw - t, y, t, rh, c);
     }
 
+    // Textured RGBA quad (minimap / image overlay).
+    void image(GLuint tex, float x, float y, float rw, float rh) {
+        overlay_ = tex;
+        quad(x, y, rw, rh, 0, 0, 1, 1, {1,1,1,1}, 2.0f);
+    }
+
     // align: 0 = left, 1 = center, 2 = right. Coordinates from top-left.
     void text(const std::string& s, float x, float y, float size,
               const glm::vec4& c, int align = 0) {
@@ -216,6 +223,9 @@ void main() {
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, font_.texture());
         glUniform1i(glGetUniformLocation(prog_, "uAtlas"), 0);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, overlay_ ? overlay_ : font_.texture());
+        glUniform1i(glGetUniformLocation(prog_, "uOverlay"), 1);
         glBindBuffer(GL_ARRAY_BUFFER, vbo_);
         glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(verts_.size() * sizeof(UIVertex)),
                      verts_.data(), GL_DYNAMIC_DRAW);
@@ -271,7 +281,7 @@ private:
         v(x0, y0, u0, v0); v(x1, y1, u1, v1); v(x0, y1, u0, v1);
     }
 
-    GLuint prog_ = 0, vao_ = 0, vbo_ = 0;
+    GLuint prog_ = 0, vao_ = 0, vbo_ = 0, overlay_ = 0;
     FontAtlas font_;
     int w_ = 1, h_ = 1;
     std::vector<UIVertex> verts_;
