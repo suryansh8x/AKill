@@ -9,6 +9,8 @@ find_package(SDL2 REQUIRED)
 find_package(OpenGL REQUIRED)
 find_package(GLEW REQUIRED)
 find_package(glm CONFIG REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(FREETYPE REQUIRED IMPORTED_TARGET freetype2)
 
 # Shared simulation code compiled into BOTH client and server.
 add_library(akill_common STATIC
@@ -19,13 +21,14 @@ target_link_libraries(akill_common PUBLIC glm::glm)
 
 # Client: renderer, input, local prediction
 add_executable(akill_client client/main.cpp)
-target_include_directories(akill_client PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(akill_client PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/client)
 target_link_libraries(akill_client PRIVATE
     akill_common
     SDL2::SDL2
     GLEW::GLEW
     OpenGL::GL
     enet
+    PkgConfig::FREETYPE
 )
 
 # Server: authoritative simulation, ENet
