@@ -24,6 +24,7 @@ target_link_libraries(akill_client PRIVATE
     SDL2::SDL2
     GLEW::GLEW
     OpenGL::GL
+    enet
 )
 
 # Server: authoritative simulation, ENet
