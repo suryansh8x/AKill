@@ -1,3 +1,4 @@
+#include "combat.h"
 #include "movement.h"
 #include "protocol.h"
 #include "world.h"
@@ -9,10 +10,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <thread>
 #include <unordered_map>
 
 using namespace akill;
+
+struct PosSample {
+    uint32_t tick;
+    glm::vec3 pos;
+};
 
 struct ServerPlayer {
     uint32_t   id = 0;
@@ -20,7 +27,23 @@ struct ServerPlayer {
     PlayerBody body;
     InputState lastInput;
     uint32_t   lastSeq = 0;
+    uint32_t   lastShotId = 0;
+    uint8_t    health = MAX_HEALTH;
+    uint8_t    ammo = MAG_SIZE;
+    bool       alive = true;
+    double     lastFireTime = -10.0;
+    double     reloadUntil = 0.0;
+    uint32_t   respawnTick = 0;
+    std::deque<PosSample> history;   // ~1.5s of positions for lag compensation
 };
+
+glm::vec3 sampleAt(const std::deque<PosSample>& hist, uint32_t targetTick) {
+    if (hist.empty()) return glm::vec3(0.0f);
+    for (auto it = hist.rbegin(); it != hist.rend(); ++it) {
+        if (it->tick <= targetTick) return it->pos;
+    }
+    return hist.front().pos;
+}
 
 int main() {
     if (enet_initialize() != 0) {
@@ -48,13 +71,26 @@ int main() {
     SnapshotPacket snap{};
     snap.type = PKT_SERVER_SNAPSHOT;
 
+    auto sendEvent = [](ENetPeer* target, EventType ev, uint32_t shooter,
+                        uint32_t victim, uint8_t damage, uint8_t victimHealth) {
+        GameEventPacket ep{};
+        ep.event = ev;
+        ep.shooterId = shooter;
+        ep.victimId = victim;
+        ep.damage = damage;
+        ep.victimHealth = victimHealth;
+        ENetPacket* p = enet_packet_create(&ep, sizeof(ep), ENET_PACKET_FLAG_RELIABLE);
+        enet_peer_send(target, 1, p);
+    };
+
     auto last = std::chrono::steady_clock::now();
     double accum = 0.0;
 
     for (;;) {
-        auto now = std::chrono::steady_clock::now();
-        accum += std::chrono::duration<double>(now - last).count();
-        last = now;
+        auto nowTime = std::chrono::steady_clock::now();
+        double now = std::chrono::duration<double>(nowTime.time_since_epoch()).count();
+        accum += std::chrono::duration<double>(nowTime - last).count();
+        last = nowTime;
         accum = std::min(accum, 0.25);
 
         ENetEvent ev;
@@ -67,6 +103,7 @@ int main() {
                     p.id = id;
                     p.peer = ev.peer;
                     p.body.pos = spawnPosition(world, id);
+                    p.history.push_back({0, p.body.pos});
                     players.emplace(id, p);
 
                     WelcomePacket welcome{};
@@ -80,13 +117,17 @@ int main() {
                     break;
                 }
                 case ENET_EVENT_TYPE_RECEIVE: {
-                    if (ev.packet->dataLength >= sizeof(InputPacket)) {
-                        InputPacket in;
-                        std::memcpy(&in, ev.packet->data, sizeof(in));
-                        if (in.type == PKT_CLIENT_INPUT) {
-                            uint32_t id = uint32_t(uintptr_t(ev.peer->data));
-                            auto it = players.find(id);
-                            if (it != players.end() && in.seq > it->second.lastSeq) {
+                    if (ev.packet->dataLength >= 1) {
+                        uint8_t kind = ev.packet->data[0];
+                        uint32_t id = uint32_t(uintptr_t(ev.peer->data));
+                        auto it = players.find(id);
+
+                        if (kind == PKT_CLIENT_INPUT &&
+                            ev.packet->dataLength >= sizeof(InputPacket) &&
+                            it != players.end()) {
+                            InputPacket in;
+                            std::memcpy(&in, ev.packet->data, sizeof(in));
+                            if (in.seq > it->second.lastSeq) {
                                 InputState st{};
                                 st.yaw = in.yaw;
                                 st.pitch = std::clamp(in.pitch, -1.54f, 1.54f);
@@ -95,6 +136,82 @@ int main() {
                                 st.buttons = in.buttons;
                                 it->second.lastSeq = in.seq;
                                 it->second.lastInput = st;
+                            }
+                        } else if (kind == PKT_CLIENT_RELOAD &&
+                                   ev.packet->dataLength >= sizeof(ReloadPacket) &&
+                                   it != players.end()) {
+                            ServerPlayer& p = it->second;
+                            if (p.alive && p.ammo < MAG_SIZE && p.reloadUntil == 0.0) {
+                                p.reloadUntil = now + RELOAD_TIME;
+                                std::printf("player %u reloading\n", p.id);
+                            }
+                        } else if (kind == PKT_CLIENT_SHOT &&
+                                   ev.packet->dataLength >= sizeof(ShotPacket) &&
+                                   it != players.end()) {
+                            ServerPlayer& shooter = it->second;
+                            ShotPacket shot;
+                            std::memcpy(&shot, ev.packet->data, sizeof(shot));
+
+                            if (!shooter.alive || shooter.reloadUntil != 0.0 ||
+                                shot.shotId <= shooter.lastShotId ||
+                                now - shooter.lastFireTime < FIRE_INTERVAL) {
+                                // Ignore duplicate / too-fast / invalid shots.
+                            } else if (shooter.ammo == 0) {
+                                shooter.reloadUntil = now + RELOAD_TIME;
+                            } else {
+                                shooter.lastShotId = shot.shotId;
+                                shooter.lastFireTime = now;
+                                --shooter.ammo;
+
+                                // Estimate shooter one-way delay from input sequence gap.
+                                uint32_t rewindTicks =
+                                    (shooter.lastSeq >= shot.clientSeq)
+                                        ? std::min(15u, shooter.lastSeq - shot.clientSeq)
+                                        : 0u;
+                                uint32_t targetTick = (tick >= rewindTicks)
+                                                      ? tick - rewindTicks : 0;
+                                glm::vec3 origin = sampleAt(shooter.history, targetTick)
+                                                   + glm::vec3(0.0f, EYE_OFFSET, 0.0f);
+                                glm::vec3 dir = aimDirection(
+                                    std::clamp(shot.yaw, -100.0f, 100.0f),
+                                    std::clamp(shot.pitch, -1.54f, 1.54f));
+                                float worldDist = world.raycast(origin, dir, WEAPON_RANGE);
+
+                                // Rewound ray-vs-player AABB test.
+                                uint32_t victimId = 0;
+                                float closest = worldDist;
+                                for (auto& [oid, target] : players) {
+                                    if (oid == shooter.id || !target.alive) continue;
+                                    glm::vec3 tp = sampleAt(target.history, targetTick);
+                                    AABB box{tp - glm::vec3(PLAYER_RADIUS, PLAYER_HEIGHT * 0.5f, PLAYER_RADIUS),
+                                             tp + glm::vec3(PLAYER_RADIUS, PLAYER_HEIGHT * 0.5f, PLAYER_RADIUS)};
+                                    float t = rayAABB(origin, dir, box, closest);
+                                    if (t > 0.0f && t < closest) {
+                                        closest = t;
+                                        victimId = oid;
+                                    }
+                                }
+
+                                if (victimId != 0) {
+                                    ServerPlayer& victim = players[victimId];
+                                    uint8_t dmg = std::min<uint8_t>(victim.health, WEAPON_DAMAGE);
+                                    victim.health = uint8_t(victim.health - dmg);
+                                    sendEvent(shooter.peer, EVT_HIT, shooter.id,
+                                              victimId, dmg, victim.health);
+                                    sendEvent(victim.peer, EVT_HIT, shooter.id,
+                                              victimId, dmg, victim.health);
+                                    std::printf("player %u hit player %u for %u (hp %u, rewind %u ticks)\n",
+                                                shooter.id, victimId, dmg, victim.health, rewindTicks);
+                                    if (victim.health == 0) {
+                                        victim.alive = false;
+                                        victim.respawnTick = tick + uint32_t(3.0f * TICK_RATE);
+                                        for (auto& [pid, other] : players)
+                                            sendEvent(other.peer, EVT_KILL, shooter.id,
+                                                      victimId, dmg, 0);
+                                        std::printf("KILL: player %u killed player %u\n",
+                                                    shooter.id, victimId);
+                                    }
+                                }
                             }
                         }
                     }
@@ -113,25 +230,47 @@ int main() {
 
         while (accum >= TICK_DT) {
             ++tick;
-            snap.tick = tick;
-            snap.count = 0;
 
             for (auto& [id, p] : players) {
-                stepBody(world, p.body, p.lastInput, TICK_DT);
-                if (snap.count < MAX_PLAYERS) {
-                    PlayerState st{};
-                    st.id = id;
-                    st.x = p.body.pos.x;
-                    st.y = p.body.pos.y;
-                    st.z = p.body.pos.z;
-                    st.yaw = p.body.yaw;
-                    st.pitch = p.body.pitch;
-                    st.flags = p.body.crouch ? 1 : 0;
-                    snap.players[snap.count++] = st;
+                if (p.reloadUntil != 0.0 && now >= p.reloadUntil) {
+                    p.ammo = MAG_SIZE;
+                    p.reloadUntil = 0.0;
                 }
+                if (!p.alive && tick >= p.respawnTick) {
+                    p.alive = true;
+                    p.health = MAX_HEALTH;
+                    p.ammo = MAG_SIZE;
+                    p.body.pos = spawnPosition(world, p.id);
+                    p.body.vel = glm::vec3(0.0f);
+                    p.history.clear();
+                    sendEvent(p.peer, EVT_RESPAWN, p.id, p.id, 0, MAX_HEALTH);
+                    std::printf("player %u respawned\n", p.id);
+                }
+                if (p.alive)
+                    stepBody(world, p.body, p.lastInput, TICK_DT);
+
+                p.history.push_back({tick, p.body.pos});
+                while (p.history.size() > 48) p.history.pop_front(); // 1.6s @ 30Hz
             }
 
-            // Each peer gets its own lastProcessedSeq for client reconciliation.
+            snap.tick = tick;
+            snap.count = 0;
+            for (auto& [id, p] : players) {
+                if (snap.count >= MAX_PLAYERS) break;
+                PlayerState st{};
+                st.id = id;
+                st.x = p.body.pos.x;
+                st.y = p.body.pos.y;
+                st.z = p.body.pos.z;
+                st.yaw = p.body.yaw;
+                st.pitch = p.body.pitch;
+                st.health = p.health;
+                st.flags = uint8_t((p.body.crouch ? FLAG_CROUCH : 0) |
+                                   (p.alive ? 0 : FLAG_DEAD));
+                st.ammo = p.ammo;
+                snap.players[snap.count++] = st;
+            }
+
             for (auto& [id, p] : players) {
                 SnapshotPacket out = snap;
                 out.lastProcessedSeq = p.lastSeq;

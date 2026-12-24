@@ -151,6 +151,17 @@ namespace akill {
         pos = (box.min + box.max) * 0.5f;
     }
 
+    float World::raycast(const glm::vec3& origin, const glm::vec3& dir, float maxDist) const {
+        // Simple fixed-step ray march; 0.05m resolution is plenty for 1m blocks.
+        constexpr float STEP = 0.05f;
+        for (float t = 0.0f; t <= maxDist; t += STEP) {
+            glm::vec3 p = origin + dir * t;
+            if (solid(int(std::floor(p.x)), int(std::floor(p.y)), int(std::floor(p.z))))
+                return t;
+        }
+        return maxDist;
+    }
+
     glm::vec3 World::blockColor(Block b, int face) {
         // Simple directional shading baked into vertex colors (no lighting pass needed).
         static constexpr float shade[6] = {0.78f, 0.72f, 1.00f, 0.45f, 0.88f, 0.68f};

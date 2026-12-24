@@ -1,6 +1,8 @@
+#include "combat.h"
 #include "movement.h"
 #include "protocol.h"
 #include "world.h"
+#include "tools/latency.h"
 
 #include <SDL2/SDL.h>
 #include <GL/glew.h>
@@ -17,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -75,9 +78,11 @@ GLuint linkProgram(const char* vs, const char* fs) {
 
 // 6 floats per vertex: position + baked flat color
 struct Vertex { float x, y, z, r, g, b; };
+struct UIVertex { float x, y, r, g, b, a; };
 struct ChunkMesh { GLuint vao = 0, vbo = 0; GLsizei count = 0; bool dirty = true; };
 struct PendingInput { uint32_t seq; InputState input; };
 struct RemotePlayer { PlayerState prev, curr; double currArrival = 0.0; bool seen = false; };
+struct KillFeedEntry { uint32_t killer, victim; double time; };
 
 static const int FACE_N[6][3] = {
     { 1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0,-1, 0}, {0, 0, 1}, {0, 0,-1}
@@ -97,6 +102,12 @@ static const int FACE_CORNERS[6][4][3] = {
     {{0,0,0},{0,1,0},{1,1,0},{1,0,0}}, // -Z
 };
 static constexpr float FACE_SHADE[6] = {0.78f, 0.72f, 1.00f, 0.45f, 0.88f, 0.68f};
+static const glm::vec3 PALETTE[8] = {
+    {0.90f, 0.25f, 0.25f}, {0.25f, 0.55f, 0.95f},
+    {0.30f, 0.80f, 0.35f}, {0.95f, 0.60f, 0.20f},
+    {0.70f, 0.35f, 0.90f}, {0.20f, 0.85f, 0.85f},
+    {0.95f, 0.85f, 0.25f}, {0.95f, 0.45f, 0.70f},
+};
 
 float vertexAO(const World& w, int face, int x, int y, int z, const int c[3]) {
     int su = (c[0]*FACE_U[face][0] + c[1]*FACE_U[face][1] + c[2]*FACE_U[face][2]) ? 1 : -1;
@@ -152,7 +163,6 @@ void buildChunk(const World& w, int cx, int cz, ChunkMesh& mesh) {
     mesh.dirty = false;
 }
 
-// Blocky player model: colored box body + head, rotated by yaw.
 void addBox(std::vector<Vertex>& verts, const glm::vec3& center,
             const glm::vec3& half, const glm::vec3& col, float yaw) {
     float c = std::cos(-yaw), s = std::sin(-yaw);
@@ -177,17 +187,20 @@ void addBox(std::vector<Vertex>& verts, const glm::vec3& center,
 }
 
 void addPlayerModel(std::vector<Vertex>& verts, const glm::vec3& pos, float yaw, uint32_t id) {
-    static const glm::vec3 PALETTE[8] = {
-        {0.90f, 0.25f, 0.25f}, {0.25f, 0.55f, 0.95f},
-        {0.30f, 0.80f, 0.35f}, {0.95f, 0.60f, 0.20f},
-        {0.70f, 0.35f, 0.90f}, {0.20f, 0.85f, 0.85f},
-        {0.95f, 0.85f, 0.25f}, {0.95f, 0.45f, 0.70f},
-    };
     glm::vec3 col = PALETTE[id % 8];
     addBox(verts, pos + glm::vec3(0.0f, -0.20f, 0.0f),
            glm::vec3(0.32f, 0.60f, 0.22f), col, yaw);
     addBox(verts, pos + glm::vec3(0.0f, 0.55f, 0.0f),
            glm::vec3(0.26f, 0.30f, 0.26f), glm::vec3(0.90f, 0.78f, 0.62f), yaw);
+}
+
+void drawRect(std::vector<UIVertex>& v, int w, int h,
+              float x, float y, float rw, float rh, const glm::vec4& col) {
+    float x0 = x / (w * 0.5f) - 1.0f, x1 = (x + rw) / (w * 0.5f) - 1.0f;
+    float y0 = y / (h * 0.5f) - 1.0f, y1 = (y + rh) / (h * 0.5f) - 1.0f;
+    auto p = [&](float px, float py) { v.push_back({px, py, col.r, col.g, col.b, col.a}); };
+    p(x0,y0); p(x1,y0); p(x1,y1);
+    p(x0,y0); p(x1,y1); p(x0,y1);
 }
 
 struct Plane { glm::vec4 p; };
@@ -221,7 +234,17 @@ InputState readInput(float yaw, float pitch, const Uint8* keys) {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    double latencyMs = 0.0, jitterMs = 0.0, lossRate = 0.0;
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--latency" && i + 1 < argc) latencyMs = std::atof(argv[++i]);
+        else if (arg == "--jitter" && i + 1 < argc) jitterMs = std::atof(argv[++i]);
+        else if (arg == "--loss" && i + 1 < argc) lossRate = std::atof(argv[++i]);
+    }
+    LatencySim sim;
+    sim.configure(latencyMs, jitterMs, lossRate);
+
     // ---- Window + OpenGL ----
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0) {
         std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
@@ -233,7 +256,7 @@ int main() {
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
 
-    SDL_Window* win = SDL_CreateWindow("AKill - Milestone 2",
+    SDL_Window* win = SDL_CreateWindow("AKill - Milestone 3",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, WINDOW_W, WINDOW_H,
         SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
     if (!win) { std::fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError()); return 1; }
@@ -281,19 +304,13 @@ void main() {
     GLuint uiProg = linkProgram(R"(
 #version 330 core
 layout(location=0) in vec2 aPos;
-void main() { gl_Position = vec4(aPos, 0.0, 1.0); })", R"(
+layout(location=1) in vec4 aColor;
+out vec4 vColor;
+void main() { gl_Position = vec4(aPos, 0.0, 1.0); vColor = aColor; })", R"(
 #version 330 core
+in vec4 vColor;
 out vec4 outColor;
-void main() { outColor = vec4(1.0, 1.0, 1.0, 0.9); })");
-
-    GLuint crossVAO = 0, crossVBO = 0;
-    glGenVertexArrays(1, &crossVAO);
-    glGenBuffers(1, &crossVBO);
-    glBindVertexArray(crossVAO);
-    glBindBuffer(GL_ARRAY_BUFFER, crossVBO);
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
-    glBindVertexArray(0);
+void main() { outColor = vColor; })");
 
     GLuint playerVAO = 0, playerVBO = 0;
     glGenVertexArrays(1, &playerVAO);
@@ -306,18 +323,16 @@ void main() { outColor = vec4(1.0, 1.0, 1.0, 0.9); })");
     glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)(3 * sizeof(float)));
     glBindVertexArray(0);
 
-    auto updateCrosshair = [&](int w, int h) {
-        float gx = 6.0f / (w * 0.5f), gy = 6.0f / (h * 0.5f);
-        float lx = 14.0f / (w * 0.5f), ly = 14.0f / (h * 0.5f);
-        float v[16] = {
-            -gx-lx,0, -gx,0,   gx,0, gx+lx,0,
-            0,-gy-ly, 0,-gy,  0,gy, 0,gy+ly
-        };
-        glBindBuffer(GL_ARRAY_BUFFER, crossVBO);
-        glBufferData(GL_ARRAY_BUFFER, sizeof(v), v, GL_DYNAMIC_DRAW);
-    };
-    int winW = WINDOW_W, winH = WINDOW_H;
-    updateCrosshair(winW, winH);
+    GLuint uiVAO = 0, uiVBO = 0;
+    glGenVertexArrays(1, &uiVAO);
+    glGenBuffers(1, &uiVBO);
+    glBindVertexArray(uiVAO);
+    glBindBuffer(GL_ARRAY_BUFFER, uiVBO);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)(2 * sizeof(float)));
+    glBindVertexArray(0);
 
     // ---- World ----
     std::printf("Generating world (seed %u)...\n", WORLD_SEED);
@@ -339,16 +354,28 @@ void main() { outColor = vec4(1.0, 1.0, 1.0, 0.9); })");
     ENetPeer* peer = enet_host_connect(client, &addr, 2, 0);
     if (!peer) { std::fprintf(stderr, "No available peers for connect\n"); return 1; }
     std::printf("Connecting to 127.0.0.1:%u...\n", SERVER_PORT);
+    if (sim.enabled())
+        std::printf("Latency simulator: %.0fms +/- %.0fms, %.0f%% loss\n",
+                    latencyMs, jitterMs, lossRate * 100.0);
 
-    // ---- Local prediction state ----
+    // ---- Local gameplay state ----
     uint32_t myId = 0;
     PlayerBody local;
     local.pos = spawnPosition(world, 1);
     glm::vec3 prevLocalPos = local.pos;
     float yaw = 0.0f, pitch = 0.0f;
     uint32_t inputSeq = 0;
+    uint32_t shotId = 0;
+    double nextFireAt = 0.0;
+    double reloadingUntil = 0.0;
+    double hitmarkerUntil = 0.0;
+    double damageFlashUntil = 0.0;
+    uint8_t myHealth = MAX_HEALTH;
+    uint8_t myAmmo = MAG_SIZE;
+    bool myAlive = true;
     std::deque<PendingInput> pending;
     std::unordered_map<uint32_t, RemotePlayer> remotes;
+    std::deque<KillFeedEntry> killFeed;
     bool connected = false;
 
     std::unordered_map<uint64_t, ChunkMesh> chunks;
@@ -384,95 +411,131 @@ void main() { outColor = vec4(1.0, 1.0, 1.0, 0.9); })");
                 pitch = std::clamp(pitch, -1.54f, 1.54f);
             } else if (ev.type == SDL_WINDOWEVENT &&
                        ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
-                winW = ev.window.data1;
-                winH = ev.window.data2;
-                glViewport(0, 0, winW, winH);
-                updateCrosshair(winW, winH);
+                glViewport(0, 0, ev.window.data1, ev.window.data2);
             }
         }
 
-        // ---- Network events ----
+        // ---- Network events (routed through latency simulator) ----
         ENetEvent nev;
         while (enet_host_service(client, &nev, 0) > 0) {
-            switch (nev.type) {
-                case ENET_EVENT_TYPE_CONNECT:
-                    connected = true;
-                    std::printf("Connected to server\n");
-                    break;
-                case ENET_EVENT_TYPE_RECEIVE: {
-                    if (nev.packet->dataLength >= 1) {
-                        uint8_t kind = nev.packet->data[0];
-                        if (kind == PKT_WELCOME &&
-                            nev.packet->dataLength >= sizeof(WelcomePacket)) {
-                            WelcomePacket w;
-                            std::memcpy(&w, nev.packet->data, sizeof(w));
-                            myId = w.playerId;
-                            local = PlayerBody{};
-                            local.pos = spawnPosition(world, myId);
-                            prevLocalPos = local.pos;
-                            pending.clear();
-                            inputSeq = 0;
-                            std::printf("Assigned player ID %u (world seed %u)\n",
-                                        myId, w.seed);
-                        } else if (kind == PKT_SERVER_SNAPSHOT &&
-                                   nev.packet->dataLength >= sizeof(SnapshotPacket)) {
-                            SnapshotPacket snap;
-                            std::memcpy(&snap, nev.packet->data, sizeof(snap));
+            if (nev.type == ENET_EVENT_TYPE_CONNECT) {
+                connected = true;
+                std::printf("Connected to server\n");
+            } else if (nev.type == ENET_EVENT_TYPE_DISCONNECT) {
+                connected = false;
+                myId = 0;
+                remotes.clear();
+                pending.clear();
+                std::printf("Disconnected from server\n");
+            } else if (nev.type == ENET_EVENT_TYPE_RECEIVE) {
+                sim.holdIncoming(nev.packet->data, nev.packet->dataLength, now);
+                enet_packet_destroy(nev.packet);
+            }
+        }
 
-                            std::unordered_set<uint32_t> aliveIds;
-                            for (int i = 0; i < snap.count; ++i) {
-                                const PlayerState& st = snap.players[i];
-                                aliveIds.insert(st.id);
-                                if (st.id == myId) {
-                                    // Reconcile: authoritative position + replay unacked inputs.
-                                    glm::vec3 serverPos(st.x, st.y, st.z);
-                                    glm::vec3 correction = serverPos - local.pos;
-                                    if (glm::length(correction) > 2.0f)
-                                        local.vel = glm::vec3(0.0f);
-                                    local.pos = serverPos;
-                                    prevLocalPos += correction;
-                                    for (const auto& p : pending)
-                                        if (p.seq > snap.lastProcessedSeq)
-                                            stepBody(world, local, p.input, TICK_DT);
-                                    while (!pending.empty() &&
-                                           pending.front().seq <= snap.lastProcessedSeq)
-                                        pending.pop_front();
-                                } else {
-                                    auto& r = remotes[st.id];
-                                    if (!r.seen) {
-                                        r.prev = st;
-                                        r.curr = st;
-                                        r.seen = true;
-                                    } else {
-                                        r.prev = r.curr;
-                                        r.curr = st;
-                                    }
-                                    r.currArrival = now;
-                                }
-                            }
-                            // Drop snapshots of players who disconnected.
-                            for (auto it = remotes.begin(); it != remotes.end(); ) {
-                                if (!aliveIds.count(it->first)) it = remotes.erase(it);
-                                else ++it;
-                            }
+        sim.update(now, [&](const std::vector<uint8_t>& data) {
+            if (data.empty()) return;
+            uint8_t kind = data[0];
+            if (kind == PKT_WELCOME && data.size() >= sizeof(WelcomePacket)) {
+                WelcomePacket w;
+                std::memcpy(&w, data.data(), sizeof(w));
+                myId = w.playerId;
+                local = PlayerBody{};
+                local.pos = spawnPosition(world, myId);
+                prevLocalPos = local.pos;
+                myHealth = MAX_HEALTH;
+                myAmmo = MAG_SIZE;
+                myAlive = true;
+                reloadingUntil = 0.0;
+                pending.clear();
+                inputSeq = 0;
+                std::printf("Assigned player ID %u (world seed %u)\n", myId, w.seed);
+            } else if (kind == PKT_SERVER_SNAPSHOT &&
+                       data.size() >= sizeof(SnapshotPacket)) {
+                SnapshotPacket snap;
+                std::memcpy(&snap, data.data(), sizeof(snap));
+
+                std::unordered_set<uint32_t> aliveIds;
+                for (int i = 0; i < snap.count; ++i) {
+                    const PlayerState& st = snap.players[i];
+                    aliveIds.insert(st.id);
+                    if (st.id == myId) {
+                        myHealth = st.health;
+                        myAmmo = st.ammo;
+                        myAlive = (st.flags & FLAG_DEAD) == 0;
+                        glm::vec3 serverPos(st.x, st.y, st.z);
+                        glm::vec3 correction = serverPos - local.pos;
+                        if (glm::length(correction) > 2.0f)
+                            local.vel = glm::vec3(0.0f);
+                        local.pos = serverPos;
+                        prevLocalPos += correction;
+                        for (const auto& p : pending)
+                            if (p.seq > snap.lastProcessedSeq)
+                                stepBody(world, local, p.input, TICK_DT);
+                        while (!pending.empty() &&
+                               pending.front().seq <= snap.lastProcessedSeq)
+                            pending.pop_front();
+                    } else {
+                        auto& r = remotes[st.id];
+                        if (!r.seen) {
+                            r.prev = st;
+                            r.curr = st;
+                            r.seen = true;
+                        } else {
+                            r.prev = r.curr;
+                            r.curr = st;
                         }
+                        r.currArrival = now;
                     }
-                    enet_packet_destroy(nev.packet);
-                    break;
                 }
-                case ENET_EVENT_TYPE_DISCONNECT:
-                    connected = false;
-                    myId = 0;
-                    remotes.clear();
-                    pending.clear();
-                    std::printf("Disconnected from server\n");
-                    break;
-                default: break;
+                for (auto it = remotes.begin(); it != remotes.end(); ) {
+                    if (!aliveIds.count(it->first)) it = remotes.erase(it);
+                    else ++it;
+                }
+            } else if (kind == PKT_SERVER_EVENT &&
+                       data.size() >= sizeof(GameEventPacket)) {
+                GameEventPacket ep;
+                std::memcpy(&ep, data.data(), sizeof(ep));
+                if (ep.event == EVT_HIT) {
+                    if (ep.shooterId == myId) hitmarkerUntil = now + 0.18;
+                    if (ep.victimId == myId) damageFlashUntil = now + 0.25;
+                    std::printf("HIT: #%u -> #%u  dmg %u  hp %u\n",
+                                ep.shooterId, ep.victimId, ep.damage, ep.victimHealth);
+                } else if (ep.event == EVT_KILL) {
+                    killFeed.push_back({ep.shooterId, ep.victimId, now});
+                    while (killFeed.size() > 5) killFeed.pop_front();
+                    std::printf("KILL: #%u killed #%u\n", ep.shooterId, ep.victimId);
+                } else if (ep.event == EVT_RESPAWN && ep.victimId == myId) {
+                    std::printf("You respawned\n");
+                }
+            }
+        });
+
+        // ---- Reload + firing ----
+        const Uint8* keys = SDL_GetKeyboardState(nullptr);
+        if (connected && myId != 0 && myAlive) {
+            bool wantReload = keys[SDL_SCANCODE_R] || myAmmo == 0;
+            if (wantReload && reloadingUntil == 0.0 && myAmmo < MAG_SIZE) {
+                reloadingUntil = now + RELOAD_TIME;
+                ReloadPacket rp{};
+                sim.send(peer, 1, &rp, sizeof(rp), true, now);
+            }
+            Uint32 mouse = SDL_GetMouseState(nullptr, nullptr);
+            bool firing = (mouse & SDL_BUTTON_LMASK) &&
+                          SDL_GetRelativeMouseMode() == SDL_TRUE;
+            if (firing && reloadingUntil == 0.0 && myAmmo > 0 && now >= nextFireAt) {
+                nextFireAt = now + FIRE_INTERVAL;
+                ShotPacket sp{};
+                sp.shotId = ++shotId;
+                sp.clientSeq = inputSeq;
+                sp.yaw = yaw;
+                sp.pitch = pitch;
+                sim.send(peer, 0, &sp, sizeof(sp), false, now);
+                --myAmmo;
             }
         }
 
         // ---- Fixed-step prediction + input sending (30 Hz) ----
-        const Uint8* keys = SDL_GetKeyboardState(nullptr);
         accum += dt;
         while (accum >= TICK_DT) {
             InputState in = readInput(yaw, pitch, keys);
@@ -489,22 +552,21 @@ void main() { outColor = vec4(1.0, 1.0, 1.0, 0.9); })");
                 pk.moveX = in.moveX;
                 pk.moveZ = in.moveZ;
                 pk.buttons = in.buttons;
-                ENetPacket* packet = enet_packet_create(&pk, sizeof(pk), 0);
-                enet_peer_send(peer, 0, packet);
+                sim.send(peer, 0, &pk, sizeof(pk), false, now);
             }
             stepBody(world, local, in, TICK_DT);
             accum -= TICK_DT;
         }
 
         // ---- Camera ----
+        int winW = 0, winH = 0;
+        SDL_GetWindowSize(win, &winW, &winH);
         float alpha = float(std::clamp(accum / TICK_DT, 0.0, 1.0));
         float eyeOffset = (keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_C])
                           ? CROUCH_EYE : EYE_OFFSET;
         glm::vec3 eye = glm::mix(prevLocalPos, local.pos, alpha)
                         + glm::vec3(0.0f, eyeOffset, 0.0f);
-        glm::vec3 look(std::cos(pitch)*std::sin(yaw), std::sin(pitch),
-                       -std::cos(pitch)*std::cos(yaw));
-        glm::mat4 view = glm::lookAt(eye, eye + look, glm::vec3(0, 1, 0));
+        glm::mat4 view = glm::lookAt(eye, eye + aimDirection(yaw, pitch), glm::vec3(0, 1, 0));
         glm::mat4 proj = glm::perspective(glm::radians(75.0f),
                                          float(winW) / float(winH), 0.05f, 240.0f);
         glm::mat4 vp = proj * view;
@@ -545,8 +607,7 @@ void main() { outColor = vec4(1.0, 1.0, 1.0, 0.9); })");
                                    glm::vec3(r.curr.x, r.curr.y, r.curr.z), t);
             float dyaw = std::atan2(std::sin(r.curr.yaw - r.prev.yaw),
                                     std::cos(r.curr.yaw - r.prev.yaw));
-            float yawRender = r.prev.yaw + dyaw * t;
-            addPlayerModel(playerVerts, p, yawRender, id);
+            addPlayerModel(playerVerts, p, r.prev.yaw + dyaw * t, id);
         }
         if (!playerVerts.empty()) {
             glBindBuffer(GL_ARRAY_BUFFER, playerVBO);
@@ -556,9 +617,73 @@ void main() { outColor = vec4(1.0, 1.0, 1.0, 0.9); })");
             glDrawArrays(GL_TRIANGLES, 0, GLsizei(playerVerts.size()));
         }
 
+        // ---- HUD ----
+        std::vector<UIVertex> ui;
+        float cx = winW * 0.5f, cy = winH * 0.5f;
+
+        // Crosshair
+        drawRect(ui, winW, winH, cx - 9, cy - 1, 5, 2, {1,1,1,0.9f});
+        drawRect(ui, winW, winH, cx + 4, cy - 1, 5, 2, {1,1,1,0.9f});
+        drawRect(ui, winW, winH, cx - 1, cy - 9, 2, 5, {1,1,1,0.9f});
+        drawRect(ui, winW, winH, cx - 1, cy + 4, 2, 5, {1,1,1,0.9f});
+
+        // Hitmarker
+        if (now < hitmarkerUntil) {
+            glm::vec4 hc(1.0f, 0.25f, 0.25f, 1.0f);
+            drawRect(ui, winW, winH, cx - 14, cy - 14, 4, 4, hc);
+            drawRect(ui, winW, winH, cx + 10, cy - 14, 4, 4, hc);
+            drawRect(ui, winW, winH, cx - 14, cy + 10, 4, 4, hc);
+            drawRect(ui, winW, winH, cx + 10, cy + 10, 4, 4, hc);
+        }
+
+        // Damage flash
+        if (now < damageFlashUntil)
+            drawRect(ui, winW, winH, 0, 0, float(winW), float(winH), {0.8f,0,0,0.22f});
+
+        // Health bar (bottom-left)
+        drawRect(ui, winW, winH, 24, 24, 224, 20, {0,0,0,0.5f});
+        float hpFrac = float(myHealth) / float(MAX_HEALTH);
+        glm::vec4 hpCol(hpFrac < 0.35f ? 0.95f : 0.25f,
+                        hpFrac < 0.35f ? 0.20f : 0.85f, 0.25f, 1.0f);
+        drawRect(ui, winW, winH, 26, 26, 220 * hpFrac, 16, hpCol);
+
+        // Ammo pips (bottom-right)
+        for (int i = 0; i < MAG_SIZE; ++i) {
+            float x = winW - 24.0f - (MAG_SIZE - i) * 7.0f;
+            glm::vec4 ac = (i < myAmmo) ? glm::vec4(0.95f, 0.85f, 0.35f, 1.0f)
+                                        : glm::vec4(0.2f, 0.2f, 0.2f, 0.5f);
+            drawRect(ui, winW, winH, x, 24, 5, 22, ac);
+        }
+        if (reloadingUntil > now) {
+            float frac = 1.0f - float((reloadingUntil - now) / RELOAD_TIME);
+            drawRect(ui, winW, winH, winW - 234.0f, 52, 210, 6, {0,0,0,0.5f});
+            drawRect(ui, winW, winH, winW - 234.0f, 52, 210 * frac, 6, {0.4f,0.8f,1.0f,1.0f});
+        }
+
+        // Kill feed (top-right stripes)
+        for (size_t i = 0; i < killFeed.size(); ++i) {
+            const auto& kf = killFeed[killFeed.size() - 1 - i];
+            float y = winH - 32.0f - float(i) * 24.0f;
+            drawRect(ui, winW, winH, winW - 224.0f, y, 200, 18, {0,0,0,0.45f});
+            glm::vec3 kc = PALETTE[kf.killer % 8];
+            glm::vec3 vc = PALETTE[kf.victim % 8];
+            drawRect(ui, winW, winH, winW - 220.0f, y + 4, 50, 10, {kc.r,kc.g,kc.b,1});
+            drawRect(ui, winW, winH, winW - 160.0f, y + 7, 20, 4, {1,1,1,0.8f});
+            drawRect(ui, winW, winH, winW - 130.0f, y + 4, 50, 10, {vc.r,vc.g,vc.b,1});
+        }
+
+        // Death overlay
+        if (!myAlive) {
+            drawRect(ui, winW, winH, 0, 0, float(winW), float(winH), {0.6f,0,0,0.25f});
+            drawRect(ui, winW, winH, cx - 90, cy - 8, 180, 16, {0.9f,0.9f,0.9f,0.8f});
+        }
+
         glUseProgram(uiProg);
-        glBindVertexArray(crossVAO);
-        glDrawArrays(GL_LINES, 0, 8);
+        glBindBuffer(GL_ARRAY_BUFFER, uiVBO);
+        glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(ui.size() * sizeof(UIVertex)),
+                     ui.data(), GL_DYNAMIC_DRAW);
+        glBindVertexArray(uiVAO);
+        glDrawArrays(GL_TRIANGLES, 0, GLsizei(ui.size()));
         glBindVertexArray(0);
 
         SDL_GL_SwapWindow(win);
@@ -566,9 +691,9 @@ void main() { outColor = vec4(1.0, 1.0, 1.0, 0.9); })");
         fpsTimer += dt;
         ++fpsFrames;
         if (fpsTimer >= 1.0) {
-            std::printf("FPS: %d  ID: %u  players: %zu  pending: %zu  pos: (%.1f, %.1f, %.1f)\n",
-                        fpsFrames, myId, remotes.size() + (myId ? 1 : 0),
-                        pending.size(), local.pos.x, local.pos.y, local.pos.z);
+            std::printf("FPS: %d  ID: %u  HP: %u  Ammo: %u  players: %zu  pending: %zu\n",
+                        fpsFrames, myId, myHealth, myAmmo,
+                        remotes.size() + (myId ? 1 : 0), pending.size());
             fpsTimer = 0.0;
             fpsFrames = 0;
         }

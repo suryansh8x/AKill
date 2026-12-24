@@ -38,6 +38,9 @@ namespace akill {
 
         void moveBody(glm::vec3& pos, const glm::vec3& delta, float radius, float height, bool& onGround) const;
 
+        // Distance to first solid block along ray, or maxDist if none.
+        float raycast(const glm::vec3& origin, const glm::vec3& dir, float maxDist) const;
+
         static glm::vec3 blockColor(Block b, int face);
 
     private:

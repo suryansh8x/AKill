@@ -19,6 +19,7 @@ target_link_libraries(akill_common PUBLIC glm::glm)
 
 # Client: renderer, input, local prediction
 add_executable(akill_client client/main.cpp)
+target_include_directories(akill_client PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(akill_client PRIVATE
     akill_common
     SDL2::SDL2
