@@ -41,9 +41,9 @@ public:
     }
 
     void holdIncoming(const void* data, size_t len, double now) {
-        if (!enabled_) return;
         const auto* b = static_cast<const uint8_t*>(data);
-        in_.push_back({std::vector<uint8_t>(b, b + len), now + delay()});
+        in_.push_back({std::vector<uint8_t>(b, b + len),
+                       enabled_ ? now + delay() : now});
     }
 
     void update(double now,

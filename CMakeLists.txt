@@ -11,6 +11,7 @@ find_package(GLEW REQUIRED)
 find_package(glm CONFIG REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(FREETYPE REQUIRED IMPORTED_TARGET freetype2)
+pkg_check_modules(PNG REQUIRED IMPORTED_TARGET libpng)
 
 # Shared simulation code compiled into BOTH client and server.
 add_library(akill_common STATIC
@@ -29,6 +30,7 @@ target_link_libraries(akill_client PRIVATE
     OpenGL::GL
     enet
     PkgConfig::FREETYPE
+    PkgConfig::PNG
 )
 
 # Server: authoritative simulation, ENet

@@ -1,6 +1,7 @@
 #include "combat.h"
 #include "movement.h"
 #include "protocol.h"
+#include "textures.h"
 #include "ui.h"
 #include "world.h"
 #include "tools/latency.h"
@@ -86,8 +87,22 @@ GLuint linkProgram(const char* vs, const char* fs) {
     return p;
 }
 
-// 9 floats per vertex: position(3), color(3), normal(3)
-struct Vertex { float x, y, z, r, g, b, nx, ny, nz; };
+// 13 floats: pos(3), normal(3), uv(2), layer(1), color(3), shade(1)
+// layer >= 0 -> sample Minecraft block texture; layer < 0 -> flat color.
+struct Vertex {
+    float x, y, z, nx, ny, nz, u, v, layer, r, g, b, shade;
+};
+
+int texFor(Block b, int face) {
+    switch (b) {
+        case GRASS:    return face == 2 ? TEX_GRASS_TOP : (face == 3 ? TEX_DIRT : TEX_GRASS_SIDE);
+        case DIRT:     return TEX_DIRT;
+        case STONE:    return face == 2 ? TEX_STONE : TEX_COBBLE;
+        case CONCRETE: return TEX_BRICKS;
+        case WOOD:     return (face == 2 || face == 3) ? TEX_LOG : TEX_PLANKS;
+        default:       return TEX_STONE;
+    }
+}
 struct ChunkMesh { GLuint vao = 0, vbo = 0; GLsizei count = 0; bool dirty = true; };
 struct PendingInput { uint32_t seq; InputState input; };
 struct RemotePlayer { PlayerState prev, curr; double currArrival = 0.0; bool seen = false; };
@@ -131,18 +146,25 @@ float vertexAO(const World& w, int face, int x, int y, int z, const int c[3]) {
     return 1.0f - 0.13f * float(occ);
 }
 
-void setupMeshAttribs(GLuint vao, GLuint vbo, const std::vector<Vertex>& verts) {
+void bindVertexLayout(GLuint vao, GLuint vbo, const std::vector<Vertex>& verts,
+                      GLenum usage = GL_STATIC_DRAW) {
     glBindVertexArray(vao);
     glBindBuffer(GL_ARRAY_BUFFER, vbo);
     glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(verts.size() * sizeof(Vertex)),
-                 verts.data(), GL_STATIC_DRAW);
+                 verts.data(), usage);
     constexpr GLsizei S = sizeof(Vertex);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, S, (void*)0);
     glEnableVertexAttribArray(1);
     glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, S, (void*)(3 * sizeof(float)));
     glEnableVertexAttribArray(2);
-    glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, S, (void*)(6 * sizeof(float)));
+    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, S, (void*)(6 * sizeof(float)));
+    glEnableVertexAttribArray(3);
+    glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, S, (void*)(8 * sizeof(float)));
+    glEnableVertexAttribArray(4);
+    glVertexAttribPointer(4, 3, GL_FLOAT, GL_FALSE, S, (void*)(9 * sizeof(float)));
+    glEnableVertexAttribArray(5);
+    glVertexAttribPointer(5, 1, GL_FLOAT, GL_FALSE, S, (void*)(12 * sizeof(float)));
     glBindVertexArray(0);
 }
 
@@ -157,13 +179,16 @@ void buildChunk(const World& w, int cx, int cz, ChunkMesh& mesh) {
                 for (int f = 0; f < 6; ++f) {
                     if (w.solid(x + FACE_N[f][0], y + FACE_N[f][1], z + FACE_N[f][2]))
                         continue;
-                    glm::vec3 col = World::blockColor(b, f);
+                    int layer = texFor(b, f);
                     auto push = [&](int ci) {
                         const int* c = FACE_CORNERS[f][ci];
                         float ao = vertexAO(w, f, x, y, z, c);
+                        float su = float(c[0]*FACE_U[f][0] + c[1]*FACE_U[f][1] + c[2]*FACE_U[f][2]);
+                        float sv = float(c[0]*FACE_V[f][0] + c[1]*FACE_V[f][1] + c[2]*FACE_V[f][2]);
                         verts.push_back({float(x + c[0]), float(y + c[1]), float(z + c[2]),
-                                         col.r * ao, col.g * ao, col.b * ao,
-                                         float(FACE_N[f][0]), float(FACE_N[f][1]), float(FACE_N[f][2])});
+                                         float(FACE_N[f][0]), float(FACE_N[f][1]), float(FACE_N[f][2]),
+                                         su, 1.0f - sv, float(layer),
+                                         1.0f, 1.0f, 1.0f, FACE_SHADE[f] * ao});
                     };
                     push(0); push(1); push(2);
                     push(0); push(2); push(3);
@@ -173,20 +198,8 @@ void buildChunk(const World& w, int cx, int cz, ChunkMesh& mesh) {
     if (!mesh.vao) {
         glGenVertexArrays(1, &mesh.vao);
         glGenBuffers(1, &mesh.vbo);
-        glBindVertexArray(mesh.vao);
-        glBindBuffer(GL_ARRAY_BUFFER, mesh.vbo);
-        constexpr GLsizei S = sizeof(Vertex);
-        glEnableVertexAttribArray(0);
-        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, S, (void*)0);
-        glEnableVertexAttribArray(1);
-        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, S, (void*)(3 * sizeof(float)));
-        glEnableVertexAttribArray(2);
-        glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, S, (void*)(6 * sizeof(float)));
-        glBindVertexArray(0);
     }
-    glBindBuffer(GL_ARRAY_BUFFER, mesh.vbo);
-    glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(verts.size() * sizeof(Vertex)),
-                 verts.data(), GL_STATIC_DRAW);
+    bindVertexLayout(mesh.vao, mesh.vbo, verts);
     mesh.count = GLsizei(verts.size());
     mesh.dirty = false;
 }
@@ -208,8 +221,8 @@ void addBox(std::vector<Vertex>& verts, const glm::vec3& center,
             int su = (k[0]*u.x + k[1]*u.y + k[2]*u.z) ? 1 : -1;
             int sv = (k[0]*v.x + k[1]*v.y + k[2]*v.z) ? 1 : -1;
             glm::vec3 p = center + rotY(half * (n + u * float(su) + v * float(sv)));
-            verts.push_back({p.x, p.y, p.z, shade.r, shade.g, shade.b,
-                             rn.x, rn.y, rn.z});
+            verts.push_back({p.x, p.y, p.z, rn.x, rn.y, rn.z,
+                             0, 0, -1.0f, shade.r, shade.g, shade.b, 1.0f});
         };
         push(0); push(1); push(2);
         push(0); push(2); push(3);
@@ -318,42 +331,57 @@ int main(int argc, char** argv) {
     const char* worldVS = R"(
 #version 330 core
 layout(location=0) in vec3 aPos;
-layout(location=1) in vec3 aColor;
-layout(location=2) in vec3 aNormal;
+layout(location=1) in vec3 aNormal;
+layout(location=2) in vec2 aUV;
+layout(location=3) in float aLayer;
+layout(location=4) in vec3 aColor;
+layout(location=5) in float aShade;
 uniform mat4 uVP;
 uniform vec3 uCamPos;
 out vec3 vColor;
 out vec3 vNormal;
 out vec3 vWorldPos;
+out vec2 vUV;
+out float vShade;
+flat out int vLayer;
 out float vDist;
 void main() {
     gl_Position = uVP * vec4(aPos, 1.0);
     vColor = aColor;
     vNormal = aNormal;
     vWorldPos = aPos;
+    vUV = aUV;
+    vLayer = int(aLayer + 0.5);
+    vShade = aShade;
     vDist = length(aPos - uCamPos);
 })";
     const char* worldFS = R"(
 #version 330 core
-in vec3 vColor;
-in vec3 vNormal;
-in vec3 vWorldPos;
-in float vDist;
+uniform sampler2DArray uBlocks;
 uniform vec3 uFogColor;
 uniform float uFogStart;
 uniform float uFogEnd;
 uniform vec3 uSunDir;
 uniform float uSeams;
+in vec3 vColor;
+in vec3 vNormal;
+in vec3 vWorldPos;
+in vec2 vUV;
+in float vShade;
+flat in int vLayer;
+in float vDist;
 out vec4 outColor;
 void main() {
+    vec3 base = vLayer < 0 ? vColor
+                           : texture(uBlocks, vec3(vUV, float(vLayer))).rgb * vColor;
     vec3 n = normalize(vNormal);
     float diff = max(dot(n, normalize(uSunDir)), 0.0);
-    float light = 0.62 + 0.38 * diff;
+    float light = 0.70 + 0.30 * diff;
     vec3 an = abs(n);
-    vec2 uv = an.x > 0.5 ? vWorldPos.yz : (an.y > 0.5 ? vWorldPos.xz : vWorldPos.xy);
-    vec2 f = abs(fract(uv) - 0.5);
-    float edge = smoothstep(0.45, 0.495, max(f.x, f.y));
-    vec3 col = vColor * light * (1.0 - uSeams * edge);
+    vec2 suv = an.x > 0.5 ? vWorldPos.yz : (an.y > 0.5 ? vWorldPos.xz : vWorldPos.xy);
+    vec2 f = abs(fract(suv) - 0.5);
+    float edge = smoothstep(0.46, 0.495, max(f.x, f.y));
+    vec3 col = base * light * vShade * (1.0 - uSeams * edge);
     float fog = clamp((vDist - uFogStart) / (uFogEnd - uFogStart), 0.0, 1.0);
     outColor = vec4(mix(col, uFogColor, fog * fog), 1.0);
 })";
@@ -365,6 +393,14 @@ void main() {
     GLint uFogEnd = glGetUniformLocation(worldProg, "uFogEnd");
     GLint uSunDir = glGetUniformLocation(worldProg, "uSunDir");
     GLint uSeams = glGetUniformLocation(worldProg, "uSeams");
+    GLint uBlocks = glGetUniformLocation(worldProg, "uBlocks");
+
+    BlockTextures blockTex;
+    if (!blockTex.load("assets/blocks")) {
+        std::fprintf(stderr, "Failed to load block textures from assets/blocks\n");
+        return 1;
+    }
+    std::printf("Loaded %d Minecraft block textures\n", TEX_COUNT);
 
     GLuint skyProg = linkProgram(R"(
 #version 330 core
@@ -403,12 +439,12 @@ void main() {
         glBindVertexArray(vao);
         glBindBuffer(GL_ARRAY_BUFFER, vbo);
         constexpr GLsizei S = sizeof(Vertex);
-        glEnableVertexAttribArray(0);
-        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, S, (void*)0);
-        glEnableVertexAttribArray(1);
-        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, S, (void*)(3 * sizeof(float)));
-        glEnableVertexAttribArray(2);
-        glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, S, (void*)(6 * sizeof(float)));
+        glEnableVertexAttribArray(0); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, S, (void*)0);
+        glEnableVertexAttribArray(1); glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, S, (void*)(3 * sizeof(float)));
+        glEnableVertexAttribArray(2); glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, S, (void*)(6 * sizeof(float)));
+        glEnableVertexAttribArray(3); glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, S, (void*)(8 * sizeof(float)));
+        glEnableVertexAttribArray(4); glVertexAttribPointer(4, 3, GL_FLOAT, GL_FALSE, S, (void*)(9 * sizeof(float)));
+        glEnableVertexAttribArray(5); glVertexAttribPointer(5, 1, GL_FLOAT, GL_FALSE, S, (void*)(12 * sizeof(float)));
         glBindVertexArray(0);
     };
     createDynamicMesh(playerVAO, playerVBO);
@@ -730,13 +766,16 @@ void main() {
 
         // ---- Render world ----
         glUseProgram(worldProg);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, blockTex.texture());
+        glUniform1i(uBlocks, 0);
         glUniformMatrix4fv(uVP, 1, GL_FALSE, glm::value_ptr(vp));
         glUniform3fv(uCamPos, 1, glm::value_ptr(eye));
         glUniform3fv(uFogColor, 1, glm::value_ptr(FOG_COLOR));
         glUniform1f(uFogStart, FOG_START);
         glUniform1f(uFogEnd, FOG_END);
         glUniform3fv(uSunDir, 1, glm::value_ptr(SUN_DIR));
-        glUniform1f(uSeams, 0.22f);
+        glUniform1f(uSeams, 0.10f);
 
         int pcx = int(std::floor(local.pos.x / CHUNK_SIZE));
         int pcz = int(std::floor(local.pos.z / CHUNK_SIZE));
@@ -783,7 +822,7 @@ void main() {
             glUniformMatrix4fv(uVP, 1, GL_FALSE, glm::value_ptr(vmVP));
             glUniform3f(uCamPos, 0, 0, 0);
             glUniform1f(uSeams, 0.0f);
-            setupMeshAttribs(weaponVAO, weaponVBO, vm);
+            bindVertexLayout(weaponVAO, weaponVBO, vm, GL_DYNAMIC_DRAW);
             glBindVertexArray(weaponVAO);
             glDrawArrays(GL_TRIANGLES, 0, GLsizei(vm.size()));
         }
