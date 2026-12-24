@@ -717,7 +717,8 @@ void main() {
         glm::mat4 vp = proj * view;
         auto planes = frustumPlanes(vp);
 
-        // ---- Render sky ----
+        // ---- Clear + render sky ----
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         glDisable(GL_DEPTH_TEST);
         glUseProgram(skyProg);
         glUniform2f(glGetUniformLocation(skyProg, "uRes"), float(winW), float(winH));
